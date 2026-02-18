@@ -2,24 +2,16 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
-	"path"
 	"strings"
 	"time"
 
-	"github.com/hashicorp/go-cleanhttp"
+	giteasdk "code.gitea.io/sdk/gitea"
 )
 
-const giteaAPIPrefix = "/api/v1"
-
 type giteaClient struct {
-	baseURL *url.URL
-	token   string
-	http    *http.Client
+	client *giteasdk.Client
 }
 
 type sourceProject struct {
@@ -63,81 +55,33 @@ type sourceCommit struct {
 	ShortID string
 }
 
-type giteaRepoResponse struct {
-	ID            int64      `json:"id"`
-	Owner         *giteaUser `json:"owner"`
-	Name          string     `json:"name"`
-	FullName      string     `json:"full_name"`
-	Description   string     `json:"description"`
-	DefaultBranch string     `json:"default_branch"`
-	CloneURL      string     `json:"clone_url"`
-}
-
-type giteaPRBranch struct {
-	Ref string `json:"ref"`
-}
-
-type giteaPullRequest struct {
-	Number    int64          `json:"number"`
-	State     string         `json:"state"`
-	Title     string         `json:"title"`
-	Body      string         `json:"body"`
-	Draft     bool           `json:"draft"`
-	Head      *giteaPRBranch `json:"head"`
-	Base      *giteaPRBranch `json:"base"`
-	User      *giteaUser     `json:"user"`
-	CreatedAt time.Time      `json:"created_at"`
-	ClosedAt  *time.Time     `json:"closed_at"`
-	MergedAt  *time.Time     `json:"merged_at"`
-}
-
-type giteaComment struct {
-	ID        int64      `json:"id"`
-	Body      string     `json:"body"`
-	User      *giteaUser `json:"user"`
-	CreatedAt time.Time  `json:"created_at"`
-}
-
-type giteaCommit struct {
-	SHA string `json:"sha"`
-}
-
-type giteaReview struct {
-	State string     `json:"state"`
-	User  *giteaUser `json:"user"`
-}
-
-type giteaUser struct {
-	ID       int64  `json:"id"`
-	Login    string `json:"login"`
-	UserName string `json:"username"`
-	FullName string `json:"full_name"`
-	Website  string `json:"website"`
-}
-
 func newGiteaClient(domain, token string, httpClient *http.Client) (*giteaClient, error) {
-	baseURL, err := url.Parse(fmt.Sprintf("https://%s", domain))
+	options := []giteasdk.ClientOption{giteasdk.SetToken(token)}
+	if httpClient != nil {
+		options = append(options, giteasdk.SetHTTPClient(httpClient))
+	}
+	client, err := giteasdk.NewClient(fmt.Sprintf("https://%s", domain), options...)
 	if err != nil {
 		return nil, err
 	}
-	if httpClient == nil {
-		httpClient = cleanhttp.DefaultPooledClient()
-	}
-	return &giteaClient{baseURL: baseURL, token: token, http: httpClient}, nil
+	return &giteaClient{client: client}, nil
 }
 
-func (c *giteaClient) getRepo(ctx context.Context, owner, repo string) (*sourceProject, error) {
-	var payload giteaRepoResponse
-	if err := c.get(ctx, fmt.Sprintf("/repos/%s/%s", owner, repo), nil, &payload); err != nil {
+func (c *giteaClient) getRepo(_ context.Context, owner, repo string) (*sourceProject, error) {
+	repository, _, err := c.client.GetRepo(owner, repo)
+	if err != nil {
 		return nil, err
+	}
+	if repository == nil {
+		return nil, fmt.Errorf("gitea returned nil repository for %s/%s", owner, repo)
 	}
 
 	result := &sourceProject{
-		ID:                payload.ID,
-		PathWithNamespace: payload.FullName,
-		Description:       payload.Description,
-		DefaultBranch:     payload.DefaultBranch,
-		HTTPURLToRepo:     payload.CloneURL,
+		ID:                repository.ID,
+		PathWithNamespace: repository.FullName,
+		Description:       repository.Description,
+		DefaultBranch:     repository.DefaultBranch,
+		HTTPURLToRepo:     repository.CloneURL,
 	}
 	if result.PathWithNamespace == "" {
 		result.PathWithNamespace = fmt.Sprintf("%s/%s", owner, repo)
@@ -145,73 +89,81 @@ func (c *giteaClient) getRepo(ctx context.Context, owner, repo string) (*sourceP
 	return result, nil
 }
 
-func (c *giteaClient) listMergeRequests(ctx context.Context, owner, repo string) ([]*sourceMergeRequest, error) {
+func (c *giteaClient) listMergeRequests(_ context.Context, owner, repo string) ([]*sourceMergeRequest, error) {
 	all := make([]*sourceMergeRequest, 0)
 	page := 1
 	limit := 100
+
 	for {
-		var payload []giteaPullRequest
-		query := map[string]string{
-			"state": "all",
-			"sort":  "oldest",
-			"page":  fmt.Sprintf("%d", page),
-			"limit": fmt.Sprintf("%d", limit),
-		}
-		if err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/pulls", owner, repo), query, &payload); err != nil {
+		items, resp, err := c.client.ListRepoPullRequests(owner, repo, giteasdk.ListPullRequestsOptions{
+			ListOptions: giteasdk.ListOptions{Page: page, PageSize: limit},
+			State:       giteasdk.StateType("all"),
+			Sort:        "oldest",
+		})
+		if err != nil {
 			return nil, err
 		}
 
-		for i := range payload {
-			pr := payload[i]
-			src := &sourceMergeRequest{
-				IID:         int(pr.Number),
-				State:       pr.State,
+		for _, pr := range items {
+			if pr == nil {
+				continue
+			}
+			state := string(pr.State)
+			if pr.HasMerged {
+				state = "merged"
+			}
+
+			source := &sourceMergeRequest{
+				IID:         int(pr.Index),
+				State:       state,
 				Title:       pr.Title,
 				Description: pr.Body,
 				Draft:       pr.Draft,
-				CreatedAt:   pr.CreatedAt,
-				ClosedAt:    pr.ClosedAt,
-				MergedAt:    pr.MergedAt,
+				ClosedAt:    pr.Closed,
+				MergedAt:    pr.Merged,
+			}
+			if pr.Created != nil {
+				source.CreatedAt = *pr.Created
 			}
 			if pr.Head != nil {
-				src.SourceBranch = pr.Head.Ref
+				source.SourceBranch = pr.Head.Ref
 			}
 			if pr.Base != nil {
-				src.TargetBranch = pr.Base.Ref
+				source.TargetBranch = pr.Base.Ref
 			}
-			if pr.User != nil {
-				src.Author = toSourceUser(pr.User)
+			if pr.Poster != nil {
+				source.Author = toSourceUser(pr.Poster)
 			}
-			all = append(all, src)
+			all = append(all, source)
 		}
 
-		if len(payload) < limit {
+		if resp == nil || resp.NextPage == 0 {
 			break
 		}
-		page++
+		page = resp.NextPage
 	}
+
 	return all, nil
 }
 
-func (c *giteaClient) listMergeRequestCommits(ctx context.Context, owner, repo string, number int) ([]*sourceCommit, error) {
+func (c *giteaClient) listMergeRequestCommits(_ context.Context, owner, repo string, number int) ([]*sourceCommit, error) {
 	all := make([]*sourceCommit, 0)
 	page := 1
 	limit := 100
+
 	for {
-		var payload []giteaCommit
-		query := map[string]string{
-			"page":  fmt.Sprintf("%d", page),
-			"limit": fmt.Sprintf("%d", limit),
-		}
-		if err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d/commits", owner, repo, number), query, &payload); err != nil {
+		items, resp, err := c.client.ListPullRequestCommits(owner, repo, int64(number), giteasdk.ListPullRequestCommitsOptions{
+			ListOptions: giteasdk.ListOptions{Page: page, PageSize: limit},
+		})
+		if err != nil {
 			return nil, err
 		}
 
-		for i := range payload {
-			sha := payload[i].SHA
-			if sha == "" {
+		for _, commit := range items {
+			if commit == nil || commit.CommitMeta == nil || commit.CommitMeta.SHA == "" {
 				continue
 			}
+			sha := commit.CommitMeta.SHA
 			shortID := sha
 			if len(shortID) > 8 {
 				shortID = shortID[:8]
@@ -219,69 +171,70 @@ func (c *giteaClient) listMergeRequestCommits(ctx context.Context, owner, repo s
 			all = append(all, &sourceCommit{ID: sha, ShortID: shortID})
 		}
 
-		if len(payload) < limit {
+		if resp == nil || resp.NextPage == 0 {
 			break
 		}
-		page++
+		page = resp.NextPage
 	}
+
 	return all, nil
 }
 
-func (c *giteaClient) listMergeRequestComments(ctx context.Context, owner, repo string, number int) ([]*sourceComment, error) {
+func (c *giteaClient) listMergeRequestComments(_ context.Context, owner, repo string, number int) ([]*sourceComment, error) {
 	all := make([]*sourceComment, 0)
 	page := 1
 	limit := 100
+
 	for {
-		var payload []giteaComment
-		query := map[string]string{
-			"page":  fmt.Sprintf("%d", page),
-			"limit": fmt.Sprintf("%d", limit),
-		}
-		if err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, number), query, &payload); err != nil {
+		items, resp, err := c.client.ListIssueComments(owner, repo, int64(number), giteasdk.ListIssueCommentOptions{
+			ListOptions: giteasdk.ListOptions{Page: page, PageSize: limit},
+		})
+		if err != nil {
 			return nil, err
 		}
 
-		for i := range payload {
-			item := payload[i]
-			comment := &sourceComment{
-				ID:        item.ID,
-				Body:      item.Body,
-				CreatedAt: item.CreatedAt,
+		for _, comment := range items {
+			if comment == nil {
+				continue
 			}
-			if item.User != nil {
-				comment.Author = toSourceUser(item.User)
+			source := &sourceComment{
+				ID:        comment.ID,
+				Body:      comment.Body,
+				CreatedAt: comment.Created,
 			}
-			all = append(all, comment)
+			if comment.Poster != nil {
+				source.Author = toSourceUser(comment.Poster)
+			}
+			all = append(all, source)
 		}
 
-		if len(payload) < limit {
+		if resp == nil || resp.NextPage == 0 {
 			break
 		}
-		page++
+		page = resp.NextPage
 	}
+
 	return all, nil
 }
 
-func (c *giteaClient) listMergeRequestApprovers(ctx context.Context, owner, repo string, number int) ([]string, error) {
+func (c *giteaClient) listMergeRequestApprovers(_ context.Context, owner, repo string, number int) ([]string, error) {
 	all := make([]string, 0)
 	page := 1
 	limit := 100
+
 	for {
-		var payload []giteaReview
-		query := map[string]string{
-			"page":  fmt.Sprintf("%d", page),
-			"limit": fmt.Sprintf("%d", limit),
-		}
-		if err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", owner, repo, number), query, &payload); err != nil {
+		reviews, resp, err := c.client.ListPullReviews(owner, repo, int64(number), giteasdk.ListPullReviewsOptions{
+			ListOptions: giteasdk.ListOptions{Page: page, PageSize: limit},
+		})
+		if err != nil {
 			return nil, err
 		}
 
-		for i := range payload {
-			review := payload[i]
-			if !strings.EqualFold(review.State, "APPROVED") || review.User == nil {
+		for _, review := range reviews {
+			if review == nil || review.Reviewer == nil || review.State != giteasdk.ReviewStateApproved {
 				continue
 			}
-			user := toSourceUser(review.User)
+			user := toSourceUser(review.Reviewer)
 			name := user.Name
 			if user.WebsiteURL != "" {
 				name = "@" + strings.TrimPrefix(strings.ToLower(user.WebsiteURL), "https://github.com/")
@@ -291,37 +244,41 @@ func (c *giteaClient) listMergeRequestApprovers(ctx context.Context, owner, repo
 			}
 		}
 
-		if len(payload) < limit {
+		if resp == nil || resp.NextPage == 0 {
 			break
 		}
-		page++
+		page = resp.NextPage
 	}
+
 	return all, nil
 }
 
-func (c *giteaClient) getUser(ctx context.Context, username string) (*sourceUser, error) {
-	var payload giteaUser
-	if err := c.get(ctx, fmt.Sprintf("/users/%s", username), nil, &payload); err != nil {
+func (c *giteaClient) getUser(_ context.Context, username string) (*sourceUser, error) {
+	user, _, err := c.client.GetUserInfo(username)
+	if err != nil {
 		return nil, err
 	}
-	user := toSourceUser(&payload)
-	return &user, nil
+	if user == nil {
+		return nil, fmt.Errorf("gitea returned nil user for %s", username)
+	}
+	source := toSourceUser(user)
+	return &source, nil
 }
 
-func (c *giteaClient) getAuthenticatedUser(ctx context.Context) (*sourceUser, error) {
-	var payload giteaUser
-	if err := c.get(ctx, "/user", nil, &payload); err != nil {
+func (c *giteaClient) getAuthenticatedUser(_ context.Context) (*sourceUser, error) {
+	user, _, err := c.client.GetMyUserInfo()
+	if err != nil {
 		return nil, err
 	}
-	user := toSourceUser(&payload)
-	return &user, nil
+	if user == nil {
+		return nil, fmt.Errorf("gitea returned nil authenticated user")
+	}
+	source := toSourceUser(user)
+	return &source, nil
 }
 
-func toSourceUser(u *giteaUser) sourceUser {
+func toSourceUser(u *giteasdk.User) sourceUser {
 	username := u.UserName
-	if username == "" {
-		username = u.Login
-	}
 	name := u.FullName
 	if name == "" {
 		name = username
@@ -331,40 +288,4 @@ func toSourceUser(u *giteaUser) sourceUser {
 		Name:       name,
 		WebsiteURL: u.Website,
 	}
-}
-
-func (c *giteaClient) get(ctx context.Context, p string, query map[string]string, out any) error {
-	u := *c.baseURL
-	u.Path = path.Join(c.baseURL.Path, giteaAPIPrefix, p)
-	values := u.Query()
-	for k, v := range query {
-		values.Set(k, v)
-	}
-	u.RawQuery = values.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "token "+c.token)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("gitea request failed: %s %s returned %d: %s", req.Method, req.URL.String(), resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	if out == nil {
-		return nil
-	}
-	if err = json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return err
-	}
-	return nil
 }
