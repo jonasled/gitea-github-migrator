@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/google/go-github/v74/github"
-	"github.com/xanzy/go-gitlab"
 )
 
 func getGithubPullRequest(ctx context.Context, org, repo string, prNumber int) (*github.PullRequest, error) {
@@ -76,25 +75,21 @@ func getGithubUser(ctx context.Context, username string) (*github.User, error) {
 	return user, nil
 }
 
-func getGitlabUser(username string) (*gitlab.User, error) {
-	user := cache.getGitlabUser(username)
+func getGiteaUser(ctx context.Context, username string) (*sourceUser, error) {
+	user := cache.getGiteaUser(username)
 	if user == nil {
 		logger.Debug("retrieving user details", "username", username)
-		users, _, err := gl.Users.ListUsers(&gitlab.ListUsersOptions{Username: &username})
+		user, err := gl.getUser(ctx, username)
 		if err != nil {
 			return nil, err
 		}
 
-		for _, user = range users {
-			if user != nil && user.Username == username {
-				logger.Trace("caching GitLab user", "username", username)
-				cache.setGitlabUser(username, *user)
-
-				return user, nil
-			}
+		if user.Username == "" {
+			return nil, fmt.Errorf("Gitea user returned empty username: %s", username)
 		}
 
-		return nil, fmt.Errorf("GitLab user not found: %s", username)
+		logger.Trace("caching Gitea user", "username", username)
+		cache.setGiteaUser(username, *user)
 	}
 
 	return user, nil

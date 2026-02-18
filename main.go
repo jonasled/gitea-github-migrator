@@ -16,7 +16,6 @@ import (
 	"os/signal"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,26 +32,26 @@ import (
 	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-retryablehttp"
-	"github.com/xanzy/go-gitlab"
 )
 
 const (
 	dateFormat          = "Mon, 2 Jan 2006"
 	defaultGithubDomain = "github.com"
-	defaultGitlabDomain = "gitlab.com"
+	defaultGiteaDomain  = "gitea.com"
 )
 
 var loop, report bool
 var deleteExistingRepos, enablePullRequests, renameMasterToMain bool
-var githubDomain, githubRepo, githubToken, githubUser, gitlabDomain, gitlabProject, gitlabToken, projectsCsvPath, renameTrunkBranch string
+var githubDomain, githubRepo, githubToken, githubUser, giteaDomain, giteaProject, giteaToken, projectsCsvPath, renameTrunkBranch string
 
 var (
-	cache          *objectCache
-	errCount       int
-	logger         hclog.Logger
-	gh             *github.Client
-	gl             *gitlab.Client
-	maxConcurrency int
+	cache                  *objectCache
+	errCount               int
+	logger                 hclog.Logger
+	gh                     *github.Client
+	gl                     *giteaClient
+	authenticatedGiteaUser *sourceUser
+	maxConcurrency         int
 )
 
 type Project = []string
@@ -127,7 +126,7 @@ func main() {
 	}()
 
 	logger = hclog.New(&hclog.LoggerOptions{
-		Name:  "gitlab-migrator",
+		Name:  "gitea-migrator",
 		Level: hclog.LevelFromString(os.Getenv("LOG_LEVEL")),
 	})
 
@@ -139,9 +138,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	gitlabToken = os.Getenv("GITLAB_TOKEN")
-	if gitlabToken == "" {
-		logger.Error("missing environment variable", "name", "GITLAB_TOKEN")
+	giteaToken = os.Getenv("GITEA_TOKEN")
+	if giteaToken == "" {
+		logger.Error("missing environment variable", "name", "GITEA_TOKEN")
 		os.Exit(1)
 	}
 
@@ -155,9 +154,9 @@ func main() {
 	flag.StringVar(&githubDomain, "github-domain", defaultGithubDomain, "specifies the GitHub domain to use")
 	flag.StringVar(&githubRepo, "github-repo", "", "the GitHub repository to migrate to")
 	flag.StringVar(&githubUser, "github-user", "", "specifies the GitHub user to use, who will author any migrated PRs (required)")
-	flag.StringVar(&gitlabDomain, "gitlab-domain", defaultGitlabDomain, "specifies the GitLab domain to use")
-	flag.StringVar(&gitlabProject, "gitlab-project", "", "the GitLab project to migrate")
-	flag.StringVar(&projectsCsvPath, "projects-csv", "", "specifies the path to a CSV file describing projects to migrate (incompatible with -gitlab-project and -github-repo)")
+	flag.StringVar(&giteaDomain, "gitea-domain", defaultGiteaDomain, "specifies the Gitea domain to use")
+	flag.StringVar(&giteaProject, "gitea-project", "", "the Gitea repository to migrate")
+	flag.StringVar(&projectsCsvPath, "projects-csv", "", "specifies the path to a CSV file describing projects to migrate (incompatible with -gitea-project and -github-repo)")
 	flag.StringVar(&renameTrunkBranch, "rename-trunk-branch", "", "specifies the new trunk branch name (incompatible with -rename-master-to-main)")
 
 	flag.IntVar(&maxConcurrency, "max-concurrency", 4, "how many projects to migrate in parallel")
@@ -173,13 +172,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	repoSpecifiedInline := githubRepo != "" && gitlabProject != ""
+	repoSpecifiedInline := githubRepo != "" && giteaProject != ""
 	if repoSpecifiedInline && projectsCsvPath != "" {
-		logger.Error("cannot specify -projects-csv and either -github-repo or -gitlab-project at the same time")
+		logger.Error("cannot specify -projects-csv and either -github-repo or -gitea-project at the same time")
 		os.Exit(1)
 	}
 	if !repoSpecifiedInline && projectsCsvPath == "" {
-		logger.Error("must specify either -projects-csv or both of -github-repo and -gitlab-project")
+		logger.Error("must specify either -projects-csv or both of -github-repo and -gitea-project")
 		os.Exit(1)
 	}
 
@@ -330,12 +329,12 @@ func main() {
 		}
 	}
 
-	gitlabOpts := make([]gitlab.ClientOptionFunc, 0)
-	if gitlabDomain != defaultGitlabDomain {
-		gitlabUrl := fmt.Sprintf("https://%s", gitlabDomain)
-		gitlabOpts = append(gitlabOpts, gitlab.WithBaseURL(gitlabUrl))
+	if gl, err = newGiteaClient(giteaDomain, giteaToken, retryClient.StandardClient()); err != nil {
+		sendErr(err)
+		os.Exit(1)
 	}
-	if gl, err = gitlab.NewClient(gitlabToken, gitlabOpts...); err != nil {
+
+	if authenticatedGiteaUser, err = gl.getAuthenticatedUser(ctx); err != nil {
 		sendErr(err)
 		os.Exit(1)
 	}
@@ -356,7 +355,7 @@ func main() {
 			os.Exit(1)
 		}
 	} else {
-		projects = []Project{{gitlabProject, githubRepo}}
+		projects = []Project{{giteaProject, githubRepo}}
 	}
 
 	if report {
@@ -378,20 +377,23 @@ func parseProjectSlugs(proj []string) ([]string, []string, error) {
 	}
 
 	delimPosition := strings.LastIndex(proj[0], "/")
-	gitlabPath := []string{
+	if delimPosition <= 0 || delimPosition == len(proj[0])-1 {
+		return nil, nil, fmt.Errorf("invalid Gitea repository: %s", proj[0])
+	}
+	giteaPath := []string{
 		proj[0][:delimPosition],
 		proj[0][delimPosition+1:],
 	}
 	githubPath := strings.Split(proj[1], "/")
 
-	if len(gitlabPath) != 2 {
-		return nil, nil, fmt.Errorf("invalid GitLab project: %s", proj[0])
+	if len(giteaPath) != 2 {
+		return nil, nil, fmt.Errorf("invalid Gitea repository: %s", proj[0])
 	}
 	if len(githubPath) != 2 {
 		return nil, nil, fmt.Errorf("invalid GitHub project: %s", proj[1])
 	}
 
-	return gitlabPath, githubPath, nil
+	return giteaPath, githubPath, nil
 }
 
 func printReport(ctx context.Context, projects []Project) {
@@ -424,66 +426,32 @@ func printReport(ctx context.Context, projects []Project) {
 	}
 
 	fmt.Println()
-	fmt.Printf("Total merge requests: %d\n", totalMergeRequests)
+	fmt.Printf("Total pull requests: %d\n", totalMergeRequests)
 	fmt.Println()
 }
 
-func reportProject(_ context.Context, proj []string) (*Report, error) {
-	gitlabPath, _, err := parseProjectSlugs(proj)
+func reportProject(ctx context.Context, proj []string) (*Report, error) {
+	giteaPath, _, err := parseProjectSlugs(proj)
 	if err != nil {
 		return nil, fmt.Errorf("parsing project slugs: %v", err)
 	}
 
-	logger.Debug("searching for GitLab project", "name", gitlabPath[1], "group", gitlabPath[0])
-	searchTerm := gitlabPath[1]
-	projectResult, _, err := gl.Projects.ListProjects(&gitlab.ListProjectsOptions{Search: &searchTerm})
+	logger.Debug("retrieving Gitea repository", "name", giteaPath[1], "owner", giteaPath[0])
+	project, err := gl.getRepo(ctx, giteaPath[0], giteaPath[1])
 	if err != nil {
-		return nil, fmt.Errorf("listing projects: %v", err)
+		return nil, fmt.Errorf("retrieving gitea repository: %v", err)
 	}
 
-	var project *gitlab.Project
-	for _, item := range projectResult {
-		if item == nil {
-			continue
-		}
-
-		if item.PathWithNamespace == proj[0] {
-			logger.Debug("found GitLab project", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", item.ID)
-			project = item
-		}
-	}
-
-	if project == nil {
-		return nil, fmt.Errorf("no matching GitLab project found: %s", proj[0])
-	}
-
-	var mergeRequests []*gitlab.MergeRequest
-
-	opts := &gitlab.ListProjectMergeRequestsOptions{
-		OrderBy: pointer("created_at"),
-		Sort:    pointer("asc"),
-	}
-
-	logger.Debug("retrieving GitLab merge requests", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID)
-	for {
-		result, resp, err := gl.MergeRequests.ListProjectMergeRequests(project.ID, opts)
-		if err != nil {
-			return nil, fmt.Errorf("retrieving gitlab merge requests: %v", err)
-		}
-
-		mergeRequests = append(mergeRequests, result...)
-
-		if resp.NextPage == 0 {
-			break
-		}
-
-		opts.Page = resp.NextPage
+	logger.Debug("retrieving Gitea pull requests", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID)
+	pullRequests, err := gl.listMergeRequests(ctx, giteaPath[0], giteaPath[1])
+	if err != nil {
+		return nil, fmt.Errorf("retrieving gitea pull requests: %v", err)
 	}
 
 	return &Report{
-		GroupName:          gitlabPath[0],
-		ProjectName:        gitlabPath[1],
-		MergeRequestsCount: len(mergeRequests),
+		GroupName:          giteaPath[0],
+		ProjectName:        giteaPath[1],
+		MergeRequestsCount: len(pullRequests),
 	}, nil
 }
 
@@ -547,32 +515,15 @@ func performMigration(ctx context.Context, projects []Project) error {
 }
 
 func migrateProject(ctx context.Context, proj []string) error {
-	gitlabPath, githubPath, err := parseProjectSlugs(proj)
+	giteaPath, githubPath, err := parseProjectSlugs(proj)
 	if err != nil {
 		return fmt.Errorf("parsing project slugs: %v", err)
 	}
 
-	logger.Info("searching for GitLab project", "name", gitlabPath[1], "group", gitlabPath[0])
-	searchTerm := gitlabPath[1]
-	projectResult, _, err := gl.Projects.ListProjects(&gitlab.ListProjectsOptions{Search: &searchTerm})
+	logger.Info("retrieving Gitea repository", "name", giteaPath[1], "owner", giteaPath[0])
+	project, err := gl.getRepo(ctx, giteaPath[0], giteaPath[1])
 	if err != nil {
-		return fmt.Errorf("listing projects: %v", err)
-	}
-
-	var project *gitlab.Project
-	for _, item := range projectResult {
-		if item == nil {
-			continue
-		}
-
-		if item.PathWithNamespace == proj[0] {
-			logger.Debug("found GitLab project", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", item.ID)
-			project = item
-		}
-	}
-
-	if project == nil {
-		return fmt.Errorf("no matching GitLab project found: %s", proj[0])
+		return fmt.Errorf("retrieving gitea repository: %v", err)
 	}
 
 	cloneUrl, err := url.Parse(project.HTTPURLToRepo)
@@ -580,7 +531,7 @@ func migrateProject(ctx context.Context, proj []string) error {
 		return fmt.Errorf("parsing clone URL: %v", err)
 	}
 
-	logger.Info("mirroring repository from GitLab to GitHub", "name", gitlabPath[1], "group", gitlabPath[0], "github_org", githubPath[0], "github_repo", githubPath[1])
+	logger.Info("mirroring repository from Gitea to GitHub", "name", giteaPath[1], "owner", giteaPath[0], "github_org", githubPath[0], "github_repo", githubPath[1])
 
 	user, err := getGithubUser(ctx, githubPath[0])
 	if err != nil {
@@ -622,7 +573,7 @@ func migrateProject(ctx context.Context, proj []string) error {
 		defaultBranch = project.DefaultBranch
 	}
 
-	homepage := fmt.Sprintf("https://%s/%s/%s", gitlabDomain, gitlabPath[0], gitlabPath[1])
+	homepage := fmt.Sprintf("https://%s/%s/%s", giteaDomain, giteaPath[0], giteaPath[1])
 
 	if createRepo {
 		if repoDeleted {
@@ -661,35 +612,39 @@ func migrateProject(ctx context.Context, proj []string) error {
 		return fmt.Errorf("updating github repo: %v", err)
 	}
 
-	cloneUrl.User = url.UserPassword("oauth2", gitlabToken)
+	cloneUser := "oauth2"
+	if authenticatedGiteaUser != nil && authenticatedGiteaUser.Username != "" {
+		cloneUser = authenticatedGiteaUser.Username
+	}
+	cloneUrl.User = url.UserPassword(cloneUser, giteaToken)
 	cloneUrlWithCredentials := cloneUrl.String()
 
 	// In-memory filesystem for worktree operations
 	fs := memfs.New()
 
-	logger.Debug("cloning repository", "name", gitlabPath[1], "group", gitlabPath[0], "url", project.HTTPURLToRepo)
+	logger.Debug("cloning repository", "name", giteaPath[1], "owner", giteaPath[0], "url", project.HTTPURLToRepo)
 	repo, err := git.CloneContext(ctx, memory.NewStorage(), fs, &git.CloneOptions{
 		URL:        cloneUrlWithCredentials,
 		Auth:       nil,
-		RemoteName: "gitlab",
+		RemoteName: "gitea",
 		Mirror:     true,
 	})
 	if err != nil {
-		return fmt.Errorf("cloning gitlab repo: %v", err)
+		return fmt.Errorf("cloning gitea repo: %v", err)
 	}
 
 	if defaultBranch != project.DefaultBranch {
-		if gitlabTrunk, err := repo.Reference(plumbing.NewBranchReferenceName(project.DefaultBranch), false); err == nil {
-			logger.Info("renaming trunk branch prior to push", "name", gitlabPath[1], "group", gitlabPath[0], "gitlab_trunk", project.DefaultBranch, "github_trunk", defaultBranch, "sha", gitlabTrunk.Hash())
+		if giteaTrunk, err := repo.Reference(plumbing.NewBranchReferenceName(project.DefaultBranch), false); err == nil {
+			logger.Info("renaming trunk branch prior to push", "name", giteaPath[1], "owner", giteaPath[0], "gitea_trunk", project.DefaultBranch, "github_trunk", defaultBranch, "sha", giteaTrunk.Hash())
 
-			logger.Debug("creating new trunk branch", "name", gitlabPath[1], "group", gitlabPath[0], "github_trunk", defaultBranch, "sha", gitlabTrunk.Hash())
-			githubTrunk := plumbing.NewHashReference(plumbing.NewBranchReferenceName(defaultBranch), gitlabTrunk.Hash())
+			logger.Debug("creating new trunk branch", "name", giteaPath[1], "owner", giteaPath[0], "github_trunk", defaultBranch, "sha", giteaTrunk.Hash())
+			githubTrunk := plumbing.NewHashReference(plumbing.NewBranchReferenceName(defaultBranch), giteaTrunk.Hash())
 			if err = repo.Storer.SetReference(githubTrunk); err != nil {
 				return fmt.Errorf("creating trunk branch: %v", err)
 			}
 
-			logger.Debug("deleting old trunk branch", "name", gitlabPath[1], "group", gitlabPath[0], "gitlab_trunk", project.DefaultBranch, "sha", gitlabTrunk.Hash())
-			if err = repo.Storer.RemoveReference(gitlabTrunk.Name()); err != nil {
+			logger.Debug("deleting old trunk branch", "name", giteaPath[1], "owner", giteaPath[0], "gitea_trunk", project.DefaultBranch, "sha", giteaTrunk.Hash())
+			if err = repo.Storer.RemoveReference(giteaTrunk.Name()); err != nil {
 				return fmt.Errorf("deleting old trunk branch: %v", err)
 			}
 		}
@@ -698,7 +653,7 @@ func migrateProject(ctx context.Context, proj []string) error {
 	githubUrl := fmt.Sprintf("https://%s/%s/%s", githubDomain, githubPath[0], githubPath[1])
 	githubUrlWithCredentials := fmt.Sprintf("https://%s:%s@%s/%s/%s", githubUser, githubToken, githubDomain, githubPath[0], githubPath[1])
 
-	logger.Debug("adding remote for GitHub repository", "name", gitlabPath[1], "group", gitlabPath[0], "url", githubUrl)
+	logger.Debug("adding remote for GitHub repository", "name", giteaPath[1], "owner", giteaPath[0], "url", githubUrl)
 	if _, err = repo.CreateRemote(&config.RemoteConfig{
 		Name:   "github",
 		URLs:   []string{githubUrlWithCredentials},
@@ -707,27 +662,27 @@ func migrateProject(ctx context.Context, proj []string) error {
 		return fmt.Errorf("adding github remote: %v", err)
 	}
 
-	logger.Debug("force-pushing to GitHub repository", "name", gitlabPath[1], "group", gitlabPath[0], "url", githubUrl)
+	logger.Debug("force-pushing to GitHub repository", "name", giteaPath[1], "owner", giteaPath[0], "url", githubUrl)
 	if err = repo.PushContext(ctx, &git.PushOptions{
 		RemoteName: "github",
 		Force:      true,
 		//Prune:      true, // causes error, attempts to delete main branch
 	}); err != nil {
 		if errors.Is(err, git.NoErrAlreadyUpToDate) {
-			logger.Debug("repository already up-to-date on GitHub", "name", gitlabPath[1], "group", gitlabPath[0], "url", githubUrl)
+			logger.Debug("repository already up-to-date on GitHub", "name", giteaPath[1], "owner", giteaPath[0], "url", githubUrl)
 		} else {
 			return fmt.Errorf("pushing to github repo: %v", err)
 		}
 	}
 
-	logger.Debug("pushing tags to GitHub repository", "name", gitlabPath[1], "group", gitlabPath[0], "url", githubUrl)
+	logger.Debug("pushing tags to GitHub repository", "name", giteaPath[1], "owner", giteaPath[0], "url", githubUrl)
 	if err = repo.PushContext(ctx, &git.PushOptions{
 		RemoteName: "github",
 		Force:      true,
 		RefSpecs:   []config.RefSpec{"refs/tags/*:refs/tags/*"},
 	}); err != nil {
 		if errors.Is(err, git.NoErrAlreadyUpToDate) {
-			logger.Debug("repository already up-to-date on GitHub", "name", gitlabPath[1], "group", gitlabPath[0], "url", githubUrl)
+			logger.Debug("repository already up-to-date on GitHub", "name", giteaPath[1], "owner", giteaPath[0], "url", githubUrl)
 		} else {
 			return fmt.Errorf("pushing to github repo: %v", err)
 		}
@@ -742,40 +697,22 @@ func migrateProject(ctx context.Context, proj []string) error {
 	}
 
 	if enablePullRequests {
-		migratePullRequests(ctx, githubPath, gitlabPath, defaultBranch, project, repo)
+		migratePullRequests(ctx, githubPath, giteaPath, defaultBranch, project, repo)
 	}
 
 	return nil
 }
 
-func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, defaultBranch string, project *gitlab.Project, repo *git.Repository) {
-	var mergeRequests []*gitlab.MergeRequest
-
-	opts := &gitlab.ListProjectMergeRequestsOptions{
-		OrderBy: pointer("created_at"),
-		Sort:    pointer("asc"),
-	}
-
-	logger.Debug("retrieving GitLab merge requests", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID)
-	for {
-		result, resp, err := gl.MergeRequests.ListProjectMergeRequests(project.ID, opts)
-		if err != nil {
-			sendErr(fmt.Errorf("retrieving gitlab merge requests: %v", err))
-			return
-		}
-
-		mergeRequests = append(mergeRequests, result...)
-
-		if resp.NextPage == 0 {
-			break
-		}
-
-		opts.Page = resp.NextPage
+func migratePullRequests(ctx context.Context, githubPath, giteaPath []string, defaultBranch string, project *sourceProject, repo *git.Repository) {
+	mergeRequests, err := gl.listMergeRequests(ctx, giteaPath[0], giteaPath[1])
+	if err != nil {
+		sendErr(fmt.Errorf("retrieving gitea pull requests: %v", err))
+		return
 	}
 
 	var successCount, failureCount int
 	totalCount := len(mergeRequests)
-	logger.Info("migrating merge requests from GitLab to GitHub", "name", gitlabPath[1], "group", gitlabPath[0], "count", totalCount)
+	logger.Info("migrating pull requests from Gitea to GitHub", "name", giteaPath[1], "owner", giteaPath[0], "count", totalCount)
 	for _, mergeRequest := range mergeRequests {
 		if mergeRequest == nil {
 			continue
@@ -834,8 +771,8 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 						break
 					}
 
-					if strings.Contains(pr.GetBody(), fmt.Sprintf("**GitLab MR Number** | %d", mergeRequest.IID)) ||
-						strings.Contains(pr.GetBody(), fmt.Sprintf("**GitLab MR Number** | [%d]", mergeRequest.IID)) {
+					if strings.Contains(pr.GetBody(), fmt.Sprintf("**Gitea PR Number** | %d", mergeRequest.IID)) ||
+						strings.Contains(pr.GetBody(), fmt.Sprintf("**Gitea PR Number** | [%d]", mergeRequest.IID)) {
 						logger.Debug("found existing pull request", "owner", githubPath[0], "repo", githubPath[1], "pr_number", pr.GetNumber())
 						pullRequest = pr
 						break
@@ -847,9 +784,9 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 			continue
 		}
 
-		// Proceed to create temporary branches when migrating a merged/closed merge request that doesn't yet have a counterpart PR in GitHub (can't create one without a branch)
-		if pullRequest == nil && !strings.EqualFold(mergeRequest.State, "opened") {
-			logger.Trace("searching for existing branch for closed/merged merge request", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID, "source_branch", mergeRequest.SourceBranch)
+		// Proceed to create temporary branches when migrating a closed pull request that doesn't yet have a counterpart PR in GitHub (can't create one without a branch)
+		if pullRequest == nil && !strings.EqualFold(mergeRequest.State, "open") {
+			logger.Trace("searching for existing branch for closed/merged pull request", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID, "source_branch", mergeRequest.SourceBranch)
 
 			// Create a worktree
 			worktree, err := repo.Worktree()
@@ -863,10 +800,10 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 			mergeRequest.SourceBranch = sourceBranchForClosedMergeRequest
 			mergeRequest.TargetBranch = targetBranchForClosedMergeRequest
 
-			logger.Trace("retrieving commits for merge request", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID)
-			mergeRequestCommits, _, err := gl.MergeRequests.GetMergeRequestCommits(project.ID, mergeRequest.IID, &gitlab.GetMergeRequestCommitsOptions{OrderBy: "created_at", Sort: "asc"})
+			logger.Trace("retrieving commits for pull request", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID)
+			mergeRequestCommits, err := gl.listMergeRequestCommits(ctx, giteaPath[0], giteaPath[1], mergeRequest.IID)
 			if err != nil {
-				sendErr(fmt.Errorf("retrieving merge request commits: %v", err))
+				sendErr(fmt.Errorf("retrieving pull request commits: %v", err))
 				failureCount++
 				continue
 			}
@@ -876,23 +813,18 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 				continue
 			}
 
-			// API is buggy, ordering is not respected, so we'll reorder by commit datestamp
-			sort.Slice(mergeRequestCommits, func(i, j int) bool {
-				return mergeRequestCommits[i].CommittedDate.Before(*mergeRequestCommits[j].CommittedDate)
-			})
-
 			if mergeRequestCommits[0] == nil {
-				sendErr(fmt.Errorf("start commit for merge request %d is nil", mergeRequest.IID))
+				sendErr(fmt.Errorf("start commit for pull request %d is nil", mergeRequest.IID))
 				failureCount++
 				continue
 			}
 			if mergeRequestCommits[len(mergeRequestCommits)-1] == nil {
-				sendErr(fmt.Errorf("end commit for merge request %d is nil", mergeRequest.IID))
+				sendErr(fmt.Errorf("end commit for pull request %d is nil", mergeRequest.IID))
 				failureCount++
 				continue
 			}
 
-			logger.Trace("inspecting start commit", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID, "sha", mergeRequestCommits[0].ShortID)
+			logger.Trace("inspecting start commit", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID, "sha", mergeRequestCommits[0].ShortID)
 			startCommit, err := object.GetCommit(repo.Storer, plumbing.NewHash(mergeRequestCommits[0].ID))
 			if err != nil {
 				sendErr(fmt.Errorf("loading start commit: %v", err))
@@ -902,17 +834,17 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 
 			if startCommit.NumParents() == 0 {
 				// Orphaned commit, start with an empty branch
-				// TODO: this isn't working as hoped, try to figure this out. in the meantime, we'll skip MRs from orphaned branches
+				// TODO: this isn't working as hoped, try to figure this out. in the meantime, we'll skip PRs from orphaned branches
 				//if err = repo.Storer.SetReference(plumbing.NewSymbolicReference("HEAD", plumbing.ReferenceName(fmt.Sprintf("refs/heads/%s", mergeRequest.TargetBranch)))); err != nil {
 				//	return fmt.Errorf("creating empty branch: %s", err)
 				//}
-				sendErr(fmt.Errorf("start commit %s for merge request %d has no parents", mergeRequestCommits[0].ShortID, mergeRequest.IID))
+				sendErr(fmt.Errorf("start commit %s for pull request %d has no parents", mergeRequestCommits[0].ShortID, mergeRequest.IID))
 				continue
 			} else {
 				// Sometimes we will be starting from a merge commit, so look for a suitable parent commit to branch out from
 				var startCommitParent *object.Commit
 				for i := 0; i < startCommit.NumParents(); i++ {
-					logger.Trace("inspecting start commit parent", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID, "sha", mergeRequestCommits[0].ShortID)
+					logger.Trace("inspecting start commit parent", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID, "sha", mergeRequestCommits[0].ShortID)
 					startCommitParent, err = startCommit.Parent(0)
 					if err != nil {
 						sendErr(fmt.Errorf("loading parent commit: %s", err))
@@ -922,11 +854,11 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 				}
 
 				if startCommitParent == nil {
-					sendErr(fmt.Errorf("identifying suitable parent of start commit %s for merge request %d", mergeRequestCommits[0].ShortID, mergeRequest.IID))
+					sendErr(fmt.Errorf("identifying suitable parent of start commit %s for pull request %d", mergeRequestCommits[0].ShortID, mergeRequest.IID))
 					failureCount++
 				}
 
-				logger.Trace("creating target branch for merged/closed merge request", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID, "branch", mergeRequest.TargetBranch, "sha", startCommitParent.Hash)
+				logger.Trace("creating target branch for merged/closed pull request", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID, "branch", mergeRequest.TargetBranch, "sha", startCommitParent.Hash)
 				if err = worktree.Checkout(&git.CheckoutOptions{
 					Create: true,
 					Force:  true,
@@ -940,7 +872,7 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 			}
 
 			endHash := plumbing.NewHash(mergeRequestCommits[len(mergeRequestCommits)-1].ID)
-			logger.Trace("creating source branch for merged/closed merge request", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID, "branch", mergeRequest.SourceBranch, "sha", endHash)
+			logger.Trace("creating source branch for merged/closed pull request", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID, "branch", mergeRequest.SourceBranch, "sha", endHash)
 			if err = worktree.Checkout(&git.CheckoutOptions{
 				Create: true,
 				Force:  true,
@@ -975,49 +907,34 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 		}
 
 		if defaultBranch != project.DefaultBranch && mergeRequest.TargetBranch == project.DefaultBranch {
-			logger.Trace("changing target trunk branch", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID, "old_trunk", project.DefaultBranch, "new_trunk", defaultBranch)
+			logger.Trace("changing target trunk branch", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID, "old_trunk", project.DefaultBranch, "new_trunk", defaultBranch)
 			mergeRequest.TargetBranch = defaultBranch
 		}
 
 		githubAuthorName := mergeRequest.Author.Name
 
-		author, err := getGitlabUser(mergeRequest.Author.Username)
-		if err != nil {
-			sendErr(fmt.Errorf("retrieving gitlab user: %v", err))
-			failureCount++
-			continue
-		}
-		if author.WebsiteURL != "" {
-			githubAuthorName = "@" + strings.TrimPrefix(strings.ToLower(author.WebsiteURL), "https://github.com/")
+		if mergeRequest.Author.Username != "" {
+			author, err := getGiteaUser(ctx, mergeRequest.Author.Username)
+			if err != nil {
+				sendErr(fmt.Errorf("retrieving gitea user: %v", err))
+				failureCount++
+				continue
+			}
+			if author.WebsiteURL != "" {
+				githubAuthorName = "@" + strings.TrimPrefix(strings.ToLower(author.WebsiteURL), "https://github.com/")
+			}
 		}
 
 		originalState := ""
-		if !strings.EqualFold(mergeRequest.State, "opened") {
-			originalState = fmt.Sprintf("> This merge request was originally **%s** on GitLab", mergeRequest.State)
+		if !strings.EqualFold(mergeRequest.State, "open") {
+			originalState = fmt.Sprintf("> This pull request was originally **%s** on Gitea", mergeRequest.State)
 		}
 
-		logger.Debug("determining merge request approvers", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID)
-		approvers := make([]string, 0)
-		awards, _, err := gl.AwardEmoji.ListMergeRequestAwardEmoji(project.ID, mergeRequest.IID, &gitlab.ListAwardEmojiOptions{PerPage: 100})
+		logger.Debug("determining pull request approvers", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID)
+		approvers, err := gl.listMergeRequestApprovers(ctx, giteaPath[0], giteaPath[1], mergeRequest.IID)
 		if err != nil {
-			sendErr(fmt.Errorf("listing merge request awards: %v", err))
-		} else {
-			for _, award := range awards {
-				if award.Name == "thumbsup" {
-					approver := award.User.Name
-
-					approverUser, err := getGitlabUser(award.User.Username)
-					if err != nil {
-						sendErr(fmt.Errorf("retrieving gitlab user: %v", err))
-						continue
-					}
-					if approverUser.WebsiteURL != "" {
-						approver = "@" + strings.TrimPrefix(strings.ToLower(approverUser.WebsiteURL), "https://github.com/")
-					}
-
-					approvers = append(approvers, approver)
-				}
-			}
+			sendErr(fmt.Errorf("listing pull request approvers: %v", err))
+			approvers = make([]string, 0)
 		}
 
 		description := mergeRequest.Description
@@ -1044,23 +961,23 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 		}
 
 		body := fmt.Sprintf(`> [!NOTE]
-> This pull request was migrated from GitLab
+> This pull request was migrated from Gitea
 >
 > |      |      |
 > | ---- | ---- |
 > | **Original Author** | %[1]s |
-> | **GitLab Project** | [%[4]s/%[5]s](https://%[10]s/%[4]s/%[5]s) |
-> | **GitLab Merge Request** | [%[11]s](https://%[10]s/%[4]s/%[5]s/merge_requests/%[2]d) |
-> | **GitLab MR Number** | [%[2]d](https://%[10]s/%[4]s/%[5]s/merge_requests/%[2]d) |
+> | **Gitea Repository** | [%[4]s/%[5]s](https://%[10]s/%[4]s/%[5]s) |
+> | **Gitea Pull Request** | [%[11]s](https://%[10]s/%[4]s/%[5]s/pulls/%[2]d) |
+> | **Gitea PR Number** | [%[2]d](https://%[10]s/%[4]s/%[5]s/pulls/%[2]d) |
 > | **Date Originally Opened** | %[6]s |%[7]s
-> | **Approved on GitLab by** | %[8]s |
+> | **Approved on Gitea by** | %[8]s |
 > |      |      |
 >
 %[9]s
 
 ## Original Description
 
-%[3]s`, githubAuthorName, mergeRequest.IID, description, gitlabPath[0], gitlabPath[1], mergeRequest.CreatedAt.Format(dateFormat), closeDate, approval, originalState, gitlabDomain, mergeRequestTitle)
+%[3]s`, githubAuthorName, mergeRequest.IID, description, giteaPath[0], giteaPath[1], mergeRequest.CreatedAt.Format(dateFormat), closeDate, approval, originalState, giteaDomain, mergeRequestTitle)
 
 		if pullRequest == nil {
 			logger.Info("creating pull request", "owner", githubPath[0], "repo", githubPath[1], "source_branch", mergeRequest.SourceBranch, "target_branch", mergeRequest.TargetBranch)
@@ -1092,7 +1009,7 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 		} else {
 			var newState *string
 			switch mergeRequest.State {
-			case "opened":
+			case "open":
 				newState = pointer("open")
 			case "closed", "merged":
 				newState = pointer("closed")
@@ -1151,29 +1068,13 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 			}
 		}
 
-		var comments []*gitlab.Note
+		var comments []*sourceComment
 		skipComments := false
-		opts := &gitlab.ListMergeRequestNotesOptions{
-			OrderBy: pointer("created_at"),
-			Sort:    pointer("asc"),
-		}
-
-		logger.Debug("retrieving GitLab merge request comments", "name", gitlabPath[1], "group", gitlabPath[0], "project_id", project.ID, "merge_request_id", mergeRequest.IID)
-		for {
-			result, resp, err := gl.Notes.ListMergeRequestNotes(project.ID, mergeRequest.IID, opts)
-			if err != nil {
-				sendErr(fmt.Errorf("listing merge request notes: %v", err))
-				skipComments = true
-				break
-			}
-
-			comments = append(comments, result...)
-
-			if resp.NextPage == 0 {
-				break
-			}
-
-			opts.Page = resp.NextPage
+		logger.Debug("retrieving Gitea pull request comments", "name", giteaPath[1], "owner", giteaPath[0], "repository_id", project.ID, "pull_request_id", mergeRequest.IID)
+		comments, err = gl.listMergeRequestComments(ctx, giteaPath[0], giteaPath[1], mergeRequest.IID)
+		if err != nil {
+			sendErr(fmt.Errorf("listing pull request comments: %v", err))
+			skipComments = true
 		}
 
 		if skipComments {
@@ -1184,7 +1085,7 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 			if err != nil {
 				sendErr(fmt.Errorf("listing pull request comments: %v", err))
 			} else {
-				logger.Info("migrating merge request comments from GitLab to GitHub", "owner", githubPath[0], "repo", githubPath[1], "pr_number", pullRequest.GetNumber(), "count", len(comments))
+				logger.Info("migrating pull request comments from Gitea to GitHub", "owner", githubPath[0], "repo", githubPath[1], "pr_number", pullRequest.GetNumber(), "count", len(comments))
 
 				for _, comment := range comments {
 					if comment == nil || comment.System {
@@ -1193,18 +1094,20 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 
 					githubCommentAuthorName := comment.Author.Name
 
-					commentAuthor, err := getGitlabUser(comment.Author.Username)
-					if err != nil {
-						sendErr(fmt.Errorf("retrieving gitlab user: %v", err))
-						failureCount++
-						break
-					}
-					if commentAuthor.WebsiteURL != "" {
-						githubCommentAuthorName = "@" + strings.TrimPrefix(strings.ToLower(commentAuthor.WebsiteURL), "https://github.com/")
+					if comment.Author.Username != "" {
+						commentAuthor, err := getGiteaUser(ctx, comment.Author.Username)
+						if err != nil {
+							sendErr(fmt.Errorf("retrieving gitea user: %v", err))
+							failureCount++
+							break
+						}
+						if commentAuthor.WebsiteURL != "" {
+							githubCommentAuthorName = "@" + strings.TrimPrefix(strings.ToLower(commentAuthor.WebsiteURL), "https://github.com/")
+						}
 					}
 
 					commentBody := fmt.Sprintf(`> [!NOTE]
-> This comment was migrated from GitLab
+> This comment was migrated from Gitea
 >
 > |      |      |
 > | ---- | ---- |
@@ -1261,5 +1164,5 @@ func migratePullRequests(ctx context.Context, githubPath, gitlabPath []string, d
 
 	skippedCount := totalCount - successCount - failureCount
 
-	logger.Info("migrated merge requests from GitLab to GitHub", "name", gitlabPath[1], "group", gitlabPath[0], "successful", successCount, "failed", failureCount, "skipped", skippedCount)
+	logger.Info("migrated pull requests from Gitea to GitHub", "name", giteaPath[1], "owner", giteaPath[0], "successful", successCount, "failed", failureCount, "skipped", skippedCount)
 }
